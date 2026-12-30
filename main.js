@@ -1,6 +1,6 @@
 const { entrypoints } = require("uxp");
 const { app, core, imaging, constants, action } = require("photoshop");
-const { unmixFromTargetRGB, shadowColorRGB } = require("./pixel-core.js");
+const { unmixFromTargetRGB, shadowColorRGB, scaleTargetRGB } = require("./pixel-core.js");
 
 function $(id) {
   return document.getElementById(id);
@@ -67,6 +67,49 @@ function getDocModeName(mode) {
 
 function isSupportedDocMode(mode) {
   return mode === constants.DocumentMode.RGB;
+}
+
+function getDocBits(doc) {
+  const BPC = constants.BitsPerChannelType;
+  if (doc.bitsPerChannel === BPC.ONE) return 1;
+  if (doc.bitsPerChannel === BPC.EIGHT) return 8;
+  if (doc.bitsPerChannel === BPC.SIXTEEN) return 16;
+  if (doc.bitsPerChannel === BPC.THIRTYTWO) return 32;
+  return null;
+}
+
+function getBitDepthName(doc) {
+  const bits = getDocBits(doc);
+  return bits ? bits + "-bit" : "Unknown bit depth (" + String(doc.bitsPerChannel) + ")";
+}
+
+function isSupportedBitDepth(doc) {
+  const bits = getDocBits(doc);
+  return bits === 8 || bits === 16;
+}
+
+function requireSupportedBitDepth(doc) {
+  if (isSupportedBitDepth(doc)) return;
+  throw new Error("Color Unmix cannot process this document's bit depth: " + getBitDepthName(doc) +
+    ". On a copy of the document, choose Image > Mode > 8 Bits/Channel, then run it again." +
+    " Work on a copy because converting loses precision.");
+}
+
+function stripErrorPrefix(message) {
+  return String(message).replace(/^(?:Error:\s*)+/, "");
+}
+
+// Photoshop's own reason can name an unrelated feature, so say which step really failed.
+async function photoshopStep(step, doc, call) {
+  const depthName = getBitDepthName(doc);
+  try {
+    return await call();
+  } catch (error) {
+    console.error(error);
+    throw new Error("Photoshop failed while " + step + " (" + depthName +
+      " document). The reason Photoshop gives may be misleading. Original error: " +
+      stripErrorPrefix(error?.message || error));
+  }
 }
 
 function isSupportedLayer(layer) {
@@ -196,6 +239,7 @@ function refreshDocInfo() {
     }
 
     const modeName = getDocModeName(doc.mode);
+    const depthName = getBitDepthName(doc);
     const layers = doc.activeLayers;
     let layerText = "No layer selected";
     let ok = false;
@@ -208,12 +252,13 @@ function refreshDocInfo() {
       layerText = "Select exactly one layer";
     }
 
-    const supportText = isSupportedDocMode(doc.mode)
-      ? "Supported document mode."
-      : "Only RGB documents are supported.";
+    let supportText = "Supported document mode.";
+    if (!isSupportedDocMode(doc.mode)) supportText = "Only RGB documents are supported.";
+    else if (!isSupportedBitDepth(doc)) supportText = "This bit depth is not supported.";
+    else if (getDocBits(doc) === 16) supportText = "16-bit support is experimental.";
 
-    info.textContent = `Mode: ${modeName}\nLayer: ${layerText}\n${supportText}`;
-    meta.textContent = `${modeName} | ${layerText}`;
+    info.textContent = `Mode: ${modeName}\nBit depth: ${depthName}\nLayer: ${layerText}\n${supportText}`;
+    meta.textContent = `${modeName} ${depthName} | ${layerText}`;
     runBtn.disabled = busy || !ok;
   } catch (err) {
     info.textContent = `Could not inspect document: ${err.message || err}`;
@@ -400,10 +445,16 @@ function requireEditableOutput(doc, groupID) {
   return output;
 }
 
+// Photoshop's native 16-bit range, and the Imaging API default (fullRange: false).
+// readPixels and writePixels both rely on that default.
+const MAX_16_BIT = 32768;
+
 async function readPixels(doc, layer, preserveAlpha) {
-  const options = { documentID: doc.id, layerID: layer.id, colorSpace: "RGB", componentSize: 8 };
+  const componentSize = getDocBits(doc) === 16 ? 16 : 8;
+  const step = "reading pixels";
+  const options = { documentID: doc.id, layerID: layer.id, colorSpace: "RGB", componentSize };
   if (preserveAlpha) options.applyAlpha = false;
-  const { imageData, sourceBounds } = await imaging.getPixels(options);
+  const { imageData, sourceBounds } = await photoshopStep(step, doc, () => imaging.getPixels(options));
   try {
     const { width, height, components, colorProfile } = imageData;
     if (components !== 3 && components !== 4) {
@@ -413,10 +464,14 @@ async function readPixels(doc, layer, preserveAlpha) {
         !Number.isFinite(sourceBounds.left) || !Number.isFinite(sourceBounds.top)) {
       throw new Error("The selected layer has no usable pixels.");
     }
-    const data = await imageData.getData({ chunky: true });
+    const data = await photoshopStep(step, doc, () => imageData.getData({ chunky: true }));
     if (data.length !== width * height * components) throw new Error("Pixel buffer size did not match the layer.");
+    if (data.BYTES_PER_ELEMENT !== componentSize / 8) {
+      throw new Error("Photoshop did not return the requested " + componentSize + "-bit pixels.");
+    }
     // Keep an owned copy because getData's backing storage is host-specific.
-    return { data: Uint8Array.from(data), width, height, components, colorProfile, sourceBounds };
+    const owned = componentSize === 16 ? Uint16Array.from(data) : Uint8Array.from(data);
+    return { data: owned, max: componentSize === 16 ? MAX_16_BIT : 255, width, height, components, colorProfile, sourceBounds };
   } finally {
     imageData.dispose();
   }
@@ -425,20 +480,21 @@ async function readPixels(doc, layer, preserveAlpha) {
 async function writePixels(doc, layer, frame, data, commandName, context) {
   checkCancelled(context);
   const { width, height, colorProfile, sourceBounds } = frame;
-  const image = await imaging.createImageDataFromBuffer(data, {
+  const step = "writing pixels";
+  const image = await photoshopStep(step, doc, () => imaging.createImageDataFromBuffer(data, {
     width, height, components: 4, colorSpace: "RGB",
     colorProfile: colorProfile || "sRGB IEC61966-2.1"
-  });
+  }));
   try {
     checkCancelled(context);
-    await imaging.putPixels({
+    await photoshopStep(step, doc, () => imaging.putPixels({
       documentID: doc.id,
       layerID: layer.id,
       imageData: image,
       replace: true,
       targetBounds: { left: sourceBounds.left, top: sourceBounds.top },
       commandName
-    });
+    }));
   } finally {
     image.dispose();
   }
@@ -446,9 +502,10 @@ async function writePixels(doc, layer, frame, data, commandName, context) {
 }
 
 async function unmixFrame(frame, options, context, commandName) {
-  const { data, width, height, components } = frame;
+  const { data, width, height, components, max } = frame;
   const totalPixels = width * height;
-  const rgba = new Uint8Array(totalPixels * 4);
+  const rgba = max === 255 ? new Uint8Array(totalPixels * 4) : new Uint16Array(totalPixels * 4);
+  const targetRGB = scaleTargetRGB(options.targetRGB, max);
   let changedPixels = 0;
   let nonTransparent = false;
 
@@ -459,8 +516,8 @@ async function unmixFrame(frame, options, context, commandName) {
     const r = data[input];
     const g = data[input + 1];
     const b = data[input + 2];
-    const a = components === 4 ? data[input + 3] : 255;
-    const result = unmixFromTargetRGB(r, g, b, a, options.targetRGB, options);
+    const a = components === 4 ? data[input + 3] : max;
+    const result = unmixFromTargetRGB(r, g, b, a, targetRGB, options, max);
     if (result.changed) changedPixels++;
     rgba[output] = result.changed ? result.rgb[0] : r;
     rgba[output + 1] = result.changed ? result.rgb[1] : g;
@@ -508,13 +565,14 @@ async function runColorUnmix() {
   await core.executeAsModal(async (context) => {
     const doc = requireDocument(initialDoc.id);
     if (!isSupportedDocMode(doc.mode)) throw new Error("This action supports RGB documents only.");
+    requireSupportedBitDepth(doc);
     const src = requireSingleLayer(doc, layerID);
     if (!isSupportedLayer(src)) throw new Error("Select an unlocked normal pixel layer.");
 
     const changedPixels = await withHistory(context, doc, commandName, async () => {
       context.reportProgress({ value: 0.02, commandName });
       setStatus("Duplicating layer…");
-      const duplicate = await src.duplicate();
+      const duplicate = await photoshopStep("duplicating the layer", doc, () => src.duplicate());
       duplicate.name = src.name + "_unmix";
 
       setStatus("Reading pixels…");
@@ -700,12 +758,12 @@ function getState() {
 
     if (roles.source || roles.cutout) {
       const { source, cutout } = requireRoles(doc, roles);
-      return { document: doc, source, cutout, options, shadowColorPct, productMode: true };
+      return { document: doc, componentSize: getDocBits(doc), source, cutout, options, shadowColorPct, productMode: true };
     }
     const selected = doc.activeLayers;
     const source = selected && selected.length === 1 ? selected[0] : null;
     if (!isSupportedLayer(source)) return null;
-    return { document: doc, source, cutout: null, options, shadowColorPct: 100 };
+    return { document: doc, componentSize: getDocBits(doc), source, cutout: null, options, shadowColorPct: 100 };
   } catch (error) {
     return null;
   }
@@ -837,7 +895,7 @@ async function runPanelTask(task) {
   try {
     await task();
   } catch (error) {
-    const message = error.message || String(error);
+    const message = stripErrorPrefix(error?.message || error);
     if (message !== "Cancelled.") console.error(error);
     setStatus(message === "Cancelled." ? message : "Error: " + message);
   } finally {
@@ -942,7 +1000,7 @@ function bindUI() {
 }
 
 const refreshEvents = ["select", "show", "hide", "set", "make", "delete", "move", "open", "close",
-  "rename", "undo"];
+  "rename", "undo", "convertMode"];
 
 function scheduleRefresh() {
   if (!panelVisible || busy || refreshTimer !== undefined) return;

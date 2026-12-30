@@ -96,7 +96,7 @@ function documentBoundsForRead(bounds, level) {
   };
 }
 
-async function readImage(request, { mask, unscaled, checkCurrent }) {
+async function readImage(request, { mask, unscaled, checkCurrent, expectedSize = 8 }) {
   let result;
   try {
     result = await request();
@@ -113,7 +113,7 @@ async function readImage(request, { mask, unscaled, checkCurrent }) {
     if (!Number.isInteger(width) || !Number.isInteger(height) ||
         width < 0 || height < 0 || width > FIT_WIDTH || height > FIT_WIDTH ||
         (mask ? components !== 1 : components !== 3 && components !== 4) ||
-        componentSize !== 8) {
+        componentSize !== expectedSize) {
       throw new Error("Photoshop returned an unsupported preview pixel format or size.");
     }
     if (!mask && image.colorProfile && image.colorProfile !== SRGB) {
@@ -129,17 +129,21 @@ async function readImage(request, { mask, unscaled, checkCurrent }) {
 
     const data = await image.getData({ chunky: true });
     checkCurrent();
-    if (data.BYTES_PER_ELEMENT !== 1 || data.length !== width * height * components) {
+    if (data.BYTES_PER_ELEMENT !== expectedSize / 8 || data.length !== width * height * components) {
       throw new Error("Photoshop returned incomplete preview pixels.");
     }
-    // Own the bytes before releasing Photoshop's memory.
-    return { bounds, width, height, components, data: Uint8Array.from(data) };
+    // Own the bytes before releasing Photoshop's memory. The preview is always 8-bit,
+    // so 16-bit samples (0..32768) are reduced here for display only.
+    const owned = expectedSize === 16
+      ? Uint8Array.from(data, (value) => Math.round(value * 255 / 32768))
+      : Uint8Array.from(data);
+    return { bounds, width, height, components, data: owned };
   } finally {
     if (image) image.dispose();
   }
 }
 
-async function readLayer(imaging, docId, layer, bounds, scale, checkCurrent) {
+async function readLayer(imaging, docId, layer, bounds, scale, checkCurrent, componentSize = 8) {
   const size = targetSize(bounds, scale);
   const options = {
     documentID: docId,
@@ -147,14 +151,15 @@ async function readLayer(imaging, docId, layer, bounds, scale, checkCurrent) {
     sourceBounds: bounds,
     colorSpace: "RGB",
     colorProfile: SRGB,
-    componentSize: 8,
+    componentSize,
     applyAlpha: false
   };
   if (size) options.targetSize = size;
   const pixels = await readImage(() => imaging.getPixels(options), {
     mask: false,
     unscaled: !size,
-    checkCurrent
+    checkCurrent,
+    expectedSize: componentSize
   });
   const clip = pixels && intersect(pixels.bounds, bounds);
   return clip ? { ...pixels, clip } : null;
@@ -372,11 +377,11 @@ function createPreview({
     const shadowColorPct = Number.isFinite(state.shadowColorPct) ? clamp(state.shadowColorPct, 0, 100) : 100;
     const product = Boolean(state.cutout || state.productMode);
     const key = JSON.stringify([
-      doc.id, state.source.id, state.cutout?.id, product, width, height, colorProfileName, historyId,
+      doc.id, state.componentSize, state.source.id, state.cutout?.id, product, width, height, colorProfileName, historyId,
       targetRGB.r, targetRGB.g, targetRGB.b, tolerancePct, targetLabel, shadowColorPct
     ]);
     return {
-      document: doc, source: state.source, cutout: state.cutout, shadowColorPct, product, key,
+      document: doc, componentSize: state.componentSize, source: state.source, cutout: state.cutout, shadowColorPct, product, key,
       width, height, colorProfileName,
       options: { targetRGB: { ...targetRGB }, tolerancePct, targetLabel }
     };
@@ -457,6 +462,11 @@ function createPreview({
         return;
       }
       const doc = snapshot.document;
+      if (snapshot.componentSize !== 8 && snapshot.componentSize !== 16) {
+        status.textContent = "Preview unavailable. Live Preview needs an 8- or 16-bit document. This one is " +
+          (snapshot.componentSize ? snapshot.componentSize + "-bit." : "an unknown bit depth.");
+        return;
+      }
       const bounds = intersect(
         { left: 0, top: 0, right: snapshot.width, bottom: snapshot.height },
         layerBounds(snapshot.source)
@@ -479,7 +489,8 @@ function createPreview({
       let overlay = null;
       const src = await withReadScope(async () => {
         checkCurrent();
-        const source = await readLayer(imaging, doc.id, snapshot.source, view.region, view.scale, checkCurrent);
+        const source = await readLayer(imaging, doc.id, snapshot.source, view.region, view.scale,
+          checkCurrent, snapshot.componentSize);
         if (snapshot.product) {
           try {
             overlay = await readCutout(imaging, snapshot, view, inspectCutout, checkCurrent);
