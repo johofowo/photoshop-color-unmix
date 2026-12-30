@@ -1,6 +1,6 @@
 const { entrypoints } = require("uxp");
 const { app, core, imaging, constants, action } = require("photoshop");
-const { unmixFromTargetRGB, shadowColorRGB } = require("./pixel-core.js");
+const { unmixFromTargetRGB, shadowColorRGB, scaleTargetRGB } = require("./pixel-core.js");
 
 function $(id) {
   return document.getElementById(id);
@@ -12,6 +12,42 @@ function clamp(v, min, max) {
 
 function clamp8(v) {
   return clamp(Math.round(v), 0, 255);
+}
+
+// Messages written for the user. Anything else reaching the panel came from Photoshop or a
+// bug, and gets explained first. Text is compared because errors can be rebuilt on the way
+// out of executeAsModal.
+const ownMessages = new Set();
+let userCancelled = false;
+
+function userError(message) {
+  ownMessages.add(message);
+  return new Error(message);
+}
+
+function explainError(error, action) {
+  const message = stripErrorPrefix(error?.message || error);
+  if (ownMessages.has(message)) return message;
+  if (error?.number === 9 || /modal (state|command)/i.test(message)) {
+    return "Photoshop is busy, which blocked " + action +
+      ". Close any open dialog, finish any text edit, crop or transform, wait for other plugins, then try again." +
+      " Original error: " + message;
+  }
+  return "Something unexpected went wrong while " + action +
+    ". Try again. If it keeps happening, save your work and restart Photoshop." +
+    " The reason below may be misleading. Original error: " + message;
+}
+
+// Photoshop raises ordinary-looking errors after the user cancels, so record the real cause.
+function runModal(task, options) {
+  return core.executeAsModal(async (context) => {
+    try {
+      return await task(context);
+    } catch (error) {
+      if (context.isCancelled) userCancelled = true;
+      throw error;
+    }
+  }, options);
 }
 
 function setStatus(msg) {
@@ -26,7 +62,7 @@ function normalizeHex(hex) {
     s = `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`;
   }
   if (!/^#[0-9a-fA-F]{6}$/.test(s)) {
-    throw new Error("Hex color must be 3 or 6 hex digits.");
+    throw userError("The target color must be 3 or 6 hex digits, such as #FFF or #FFFFFF.");
   }
   return s.toUpperCase();
 }
@@ -69,6 +105,87 @@ function isSupportedDocMode(mode) {
   return mode === constants.DocumentMode.RGB;
 }
 
+function getDocBits(doc) {
+  const BPC = constants.BitsPerChannelType;
+  if (doc.bitsPerChannel === BPC.ONE) return 1;
+  if (doc.bitsPerChannel === BPC.EIGHT) return 8;
+  if (doc.bitsPerChannel === BPC.SIXTEEN) return 16;
+  if (doc.bitsPerChannel === BPC.THIRTYTWO) return 32;
+  return null;
+}
+
+function getBitDepthName(doc) {
+  const bits = getDocBits(doc);
+  return bits ? bits + "-bit" : "Unknown bit depth (" + String(doc.bitsPerChannel) + ")";
+}
+
+function isSupportedBitDepth(doc) {
+  const bits = getDocBits(doc);
+  return bits === 8 || bits === 16;
+}
+
+function requireSupportedBitDepth(doc) {
+  if (isSupportedBitDepth(doc)) return;
+  throw userError("Color Unmix cannot process this document's bit depth: " + getBitDepthName(doc) +
+    ". On a copy of the document, choose Image > Mode > 8 Bits/Channel, then run it again." +
+    " Work on a copy because converting loses precision.");
+}
+
+function stripErrorPrefix(message) {
+  return String(message).replace(/^(?:Error:\s*)+/, "");
+}
+
+// Photoshop's own reason can name an unrelated feature, so say which step really failed.
+async function photoshopStep(step, doc, call) {
+  const depthName = getBitDepthName(doc);
+  try {
+    return await call();
+  } catch (error) {
+    console.error(error);
+    const original = stripErrorPrefix(error?.message || error);
+    if (original.includes("No pixels in the requested area")) {
+      throw userError("This layer is empty. Select a layer that contains image pixels. Original error: " + original);
+    }
+    throw userError("Photoshop failed while " + step + " (" + depthName + " document). " +
+      (depthName === "16-bit"
+        ? "If it happens again, try a copy of the document set to Image > Mode > 8 Bits/Channel."
+        : "Save your work, restart Photoshop, and try again.") +
+      " The reason Photoshop gives may be misleading. Original error: " + original);
+  }
+}
+
+function getModeFix(doc) {
+  const first = doc.mode === constants.DocumentMode.BITMAP ? "Grayscale, then Image > Mode > " : "";
+  return "On a copy of the document, choose Image > Mode > " + first + "RGB Color.";
+}
+
+function requireRGBDocument(doc, feature) {
+  if (isSupportedDocMode(doc.mode)) return;
+  throw userError(feature + " needs an RGB document. This one is " + getDocModeName(doc.mode) + ". " + getModeFix(doc));
+}
+
+// Says why a layer cannot be used and how to fix it, or returns "" when it can.
+function getLayerProblem(layer, needsFullUnlock = false) {
+  const name = "\"" + layer.name + "\"";
+  if (layer.isBackgroundLayer) {
+    return name + " is a locked Background layer. Click its lock icon in the Layers panel to turn it into a normal layer.";
+  }
+  if (layer.kind === constants.LayerKind.GROUP) return name + " is a group. Select a pixel layer inside it instead.";
+  if (layer.kind !== constants.LayerKind.NORMAL) {
+    return name + " is not a pixel layer. Select a pixel layer. For text, a shape or a smart object," +
+      " duplicate it and choose Layer > Rasterize > Layer.";
+  }
+  if (layer.allLocked || (needsFullUnlock && layer.locked)) {
+    return name + " is locked. Turn off its locks at the top of the Layers panel.";
+  }
+  return "";
+}
+
+function requireUsableLayer(layer, needsFullUnlock) {
+  const problem = getLayerProblem(layer, needsFullUnlock);
+  if (problem) throw userError(problem);
+}
+
 function isSupportedLayer(layer) {
   return !!layer &&
     !layer.isBackgroundLayer &&
@@ -92,7 +209,7 @@ function syncRGBFromHex(forceNormalize = false) {
   const parsed = tryParseCompleteHex($("hexInput").value);
   if (!parsed) {
     if (forceNormalize) {
-      throw new Error("Hex color must be 3 or 6 hex digits.");
+      throw userError("The target color must be 3 or 6 hex digits, such as #FFF or #FFFFFF.");
     }
     return false;
   }
@@ -169,7 +286,7 @@ function getUIOptions() {
 function applyForegroundColorToUI() {
   const fg = app.foregroundColor;
   if (!fg) {
-    throw new Error("Could not read Photoshop foreground color.");
+    throw userError("Photoshop did not report a foreground color. Pick one in the Tools panel, or type the target color here.");
   }
   const r = clamp8(fg.rgb.red);
   const g = clamp8(fg.rgb.green);
@@ -179,6 +296,10 @@ function applyForegroundColorToUI() {
   $("bInput").value = String(b);
   $("hexInput").value = rgbToHex(r, g, b);
   updateMiniSwatch();
+}
+
+function showDocAlert(visible) {
+  $("docAlert").style.display = visible ? "block" : "none";
 }
 
 function refreshDocInfo() {
@@ -191,33 +312,42 @@ function refreshDocInfo() {
     if (!doc) {
       info.textContent = "No document is open.";
       meta.textContent = "No document";
+      showDocAlert(false);
       runBtn.disabled = true;
       return;
     }
 
     const modeName = getDocModeName(doc.mode);
+    const depthName = getBitDepthName(doc);
     const layers = doc.activeLayers;
     let layerText = "No layer selected";
+    let layerProblem = "";
     let ok = false;
 
     if (layers && layers.length === 1) {
       const layer = layers[0];
       layerText = layer.name;
+      layerProblem = getLayerProblem(layer);
       ok = isSupportedLayer(layer) && isSupportedDocMode(doc.mode);
     } else if (layers && layers.length > 1) {
       layerText = "Select exactly one layer";
     }
 
-    const supportText = isSupportedDocMode(doc.mode)
-      ? "Supported document mode."
-      : "Only RGB documents are supported.";
+    let supportText = "Supported document mode.";
+    if (!isSupportedDocMode(doc.mode)) supportText = "Only RGB documents are supported. " + getModeFix(doc);
+    else if (!isSupportedBitDepth(doc)) supportText = "This bit depth is not supported. On a copy, choose Image > Mode > 8 Bits/Channel.";
+    else if (getDocBits(doc) === 16) supportText = "16-bit support is experimental.";
 
-    info.textContent = `Mode: ${modeName}\nLayer: ${layerText}\n${supportText}`;
-    meta.textContent = `${modeName} | ${layerText}`;
+    info.textContent = `Mode: ${modeName}\nBit depth: ${depthName}\nLayer: ${layerText}\n${supportText}` +
+      (layerProblem ? `\n${layerProblem}` : "");
+    meta.textContent = `${modeName} ${depthName} | ${layerText}`;
+    // A finished Product + Shadow group is a valid selection for Shadow Color.
+    showDocAlert(!isSupportedDocMode(doc.mode) || !isSupportedBitDepth(doc) || (!ok && !selectedOutput(doc)));
     runBtn.disabled = busy || !ok;
   } catch (err) {
-    info.textContent = `Could not inspect document: ${err.message || err}`;
+    info.textContent = `Could not read the document's details. Click Refresh to try again. Original error: ${err?.message || err}`;
     meta.textContent = "Inspect error";
+    showDocAlert(true);
     runBtn.disabled = true;
   }
 }
@@ -231,6 +361,8 @@ const SHADOW_NAME = /^Shadow color (100|[1-9]?\d)% \[Color Unmix 2\.0\]$/;
 const PRODUCT_PREFIX = "Product — ";
 const PRODUCT_COMMAND = "Create Product + Shadow";
 const COLOR_COMMAND = "Apply Shadow Color";
+const ARRANGEMENT_ERROR = "Photoshop did not place the new layers as expected, so the group was not kept." +
+  " If the layer stack looks changed, use Undo. Then try again, ideally on a copy with only the photo and cutout layers.";
 
 let roles = { source: null, cutout: null };
 let shadowColorPct = 100;
@@ -242,7 +374,7 @@ let panelVisible = false;
 let busy = false;
 
 function checkCancelled(context) {
-  if (context.isCancelled) throw new Error("Cancelled.");
+  if (context.isCancelled) throw userError("Cancelled.");
 }
 
 async function withHistory(context, doc, name, task) {
@@ -268,26 +400,29 @@ async function withHistory(context, doc, name, task) {
 
 function requireDocument(documentID) {
   const doc = app.activeDocument;
-  if (!doc) throw new Error("No document is open.");
+  if (!doc) throw userError("No document is open. Open an image in Photoshop first.");
   if (documentID !== undefined && doc.id !== documentID) {
-    throw new Error("The active document changed. Select the intended document and try again.");
+    throw userError("The active document changed. Select the intended document and try again.");
   }
   return doc;
 }
 
 function requireSingleLayer(doc, layerID) {
   const layers = doc.activeLayers;
-  if (!layers || layers.length !== 1) throw new Error("Select exactly one layer.");
+  if (!layers || layers.length !== 1) throw userError("Select exactly one layer in the Layers panel.");
   const layer = layers[0];
   if (layerID !== undefined && layer.id !== layerID) {
-    throw new Error("The selected layer changed. Try again with the intended layer selected.");
+    throw userError("The selected layer changed. Try again with the intended layer selected.");
   }
   return layer;
 }
 
 function requireProductDocument(doc) {
-  if (!doc || !isSupportedDocMode(doc.mode) || doc.bitsPerChannel !== constants.BitsPerChannelType.EIGHT) {
-    throw new Error("Product + Shadow requires an 8-bit RGB document.");
+  if (!doc) throw userError("No document is open. Open an image in Photoshop first.");
+  requireRGBDocument(doc, "Product + Shadow");
+  if (doc.bitsPerChannel !== constants.BitsPerChannelType.EIGHT) {
+    throw userError("Product + Shadow needs an 8-bit document. This one is " + getBitDepthName(doc) +
+      ". On a copy of the document, choose Image > Mode > 8 Bits/Channel. Work on a copy because converting loses precision.");
   }
 }
 
@@ -315,23 +450,26 @@ function findProductLayer(doc, id) {
 }
 
 function requireProductLayer(doc, ref, roleLabel) {
-  if (!ref) throw new Error("Assign the " + roleLabel + " layer.");
-  if (doc.id !== ref.documentID) throw new Error("The " + roleLabel + " belongs to another document.");
+  if (!ref) throw userError("Select the " + roleLabel + " layer, then click \"Set " + roleLabel + "\".");
+  if (doc.id !== ref.documentID) throw userError("The " + roleLabel +
+    " was set in another document. Switch back to it, or click Clear roles and set both layers here.");
   const found = findProductLayer(doc, ref.layerID);
-  if (!found) throw new Error("The " + roleLabel + " must be a top-level layer or a saved Color Unmix original.");
+  if (!found) throw userError("The " + roleLabel +
+    " was deleted or is inside a group. Move it out of the group, or set a different layer.");
   const { siblings: layers, index, container } = found;
   const layer = layers[index];
-  if (!isSupportedLayer(layer) || layer.locked) {
-    throw new Error("The " + roleLabel + " must be an unlocked pixel layer.");
-  }
+  const problem = getLayerProblem(layer, true);
+  if (problem) throw userError("The " + roleLabel + " cannot be used. " + problem);
   if (layer.linkedLayers && layer.linkedLayers.length) {
-    throw new Error("The " + roleLabel + " must be unlinked.");
+    throw userError("The " + roleLabel + " is linked to another layer. Select it and choose Layer > Unlink Layers.");
   }
   if (layer.isClippingMask || (index > 0 && layers[index - 1].isClippingMask)) {
-    throw new Error("The " + roleLabel + " cannot be part of a clipping stack.");
+    throw userError("The " + roleLabel +
+      " is part of a clipping mask. Choose Layer > Release Clipping Mask on the clipped layer.");
   }
   if (layer.blendMode !== constants.BlendMode.NORMAL || layer.opacity !== 100 || layer.fillOpacity !== 100) {
-    throw new Error("Use Normal blending and 100% opacity and fill on the " + roleLabel + ".");
+    throw userError("In the Layers panel, set the " + roleLabel +
+      " to Normal blending, 100% Opacity and 100% Fill.");
   }
   return { layer, index, container };
 }
@@ -340,9 +478,10 @@ function requireRoles(doc, assigned) {
   requireProductDocument(doc);
   const source = requireProductLayer(doc, assigned.source, "original photo");
   const cutout = requireProductLayer(doc, assigned.cutout, "product cutout");
-  if (source.layer.id === cutout.layer.id) throw new Error("Assign two different layers.");
+  if (source.layer.id === cutout.layer.id) throw userError("The original photo and the product cutout must be two different layers. Select another layer for one of them.");
   if (source.container?.id !== cutout.container?.id) {
-    throw new Error("Assign two top-level layers or two layers from the same Color Unmix originals group.");
+    throw userError("One layer is in a hidden \"" + ORIGINALS_NAME +
+      "\" group and the other is not. Use two layers from the same place.");
   }
   const upper = source.index < cutout.index ? source.layer : cutout.layer;
   return {
@@ -351,6 +490,41 @@ function requireRoles(doc, assigned) {
     anchor: source.container || upper,
     originals: source.container
   };
+}
+
+const COLOR_COPY_NAME = /^([\s\S]*) \[Shadow color (100|[1-9]?\d)%\]$/;
+
+// Shadow Color on a layer outside a generated group. The recolored copy sits directly above
+// its unmixed source, so either one can be selected and changes always start from the source.
+function requireColorLayer(doc) {
+  requireRGBDocument(doc, "Shadow Color");
+  requireSupportedBitDepth(doc);
+  const usable = (layer) => isSupportedLayer(layer) && !layer.locked;
+  const selected = requireSingleLayer(doc);
+  if (selected.kind === constants.LayerKind.GROUP) {
+    throw userError("\"" + selected.name + "\" is not a complete Product + Shadow group made by this plugin." +
+      " Select an unmixed layer, or a group whose layers have not been renamed, added or removed.");
+  }
+  requireUsableLayer(selected, true);
+  const siblings = selected.parent ? selected.parent.layers : doc.layers;
+  const index = indexOfLayer(siblings, selected.id);
+  const selectedMatch = COLOR_COPY_NAME.exec(selected.name);
+  const sourceIndex = selectedMatch ? index + 1 : index;
+  const source = siblings[sourceIndex];
+  if (selectedMatch && (!usable(source) || source.name !== selectedMatch[1])) {
+    throw userError("Shadow Color needs the unmixed layer \"" + selectedMatch[1] +
+      "\" directly below this one, unlocked and with that exact name. Put it back there, or select another unmixed layer.");
+  }
+  const above = sourceIndex > 0 ? siblings[sourceIndex - 1] : null;
+  const match = above ? COLOR_COPY_NAME.exec(above.name) : null;
+  const copy = match && match[1] === source.name ? above : null;
+  if (copy && !usable(copy)) throw userError("\"" + copy.name + "\" above this layer is locked. Turn off its locks at the top of the Layers panel.");
+  const next = copy ? siblings[sourceIndex - 2] : above;
+  if ([source, copy, next].some((layer) => layer && layer.isClippingMask)) {
+    throw userError("Shadow Color cannot use a layer that is part of a clipping mask." +
+      " Delete the clipped layer, or choose Layer > Release Clipping Mask on it.");
+  }
+  return { source, copy, pct: copy ? Number(match[2]) : null };
 }
 
 function sameBounds(a, b) {
@@ -390,33 +564,59 @@ function requireEditableOutput(doc, groupID) {
   requireProductDocument(doc);
   const output = selectedOutput(doc);
   if (!output || (groupID !== undefined && groupID !== output.group.id)) {
-    throw new Error("Select an intact Product + Shadow group or one of its layers.");
+    throw userError("Select a Product + Shadow group made by this plugin, or one of its layers." +
+      " Its layers must not be renamed, added or removed.");
   }
   const { shadow, baseline } = output;
-  if (!baseline.allLocked || baseline.visible || shadow.locked || shadow.isClippingMask ||
-      !sameBounds(shadow.boundsNoEffects, baseline.boundsNoEffects)) {
-    throw new Error("Shadow Color needs the hidden, locked source and matching shadow bounds.");
+  if (!baseline.allLocked || baseline.visible) {
+    throw userError("Shadow Color needs \"" + baseline.name + "\" to stay hidden and fully locked. Hide it and lock all.");
+  }
+  if (shadow.locked) throw userError("\"" + shadow.name + "\" is locked. Turn off its locks at the top of the Layers panel.");
+  if (shadow.isClippingMask) {
+    throw userError("\"" + shadow.name + "\" is clipped to another layer. Choose Layer > Release Clipping Mask on it.");
+  }
+  if (!sameBounds(shadow.boundsNoEffects, baseline.boundsNoEffects)) {
+    throw userError("\"" + shadow.name + "\" was moved or edited, so it no longer lines up with its saved source." +
+      " Undo that change, or create the group again.");
   }
   return output;
 }
 
+// Photoshop's native 16-bit range, and the Imaging API default (fullRange: false).
+// readPixels and writePixels both rely on that default.
+const MAX_16_BIT = 32768;
+const INCOMPLETE_READ = "Photoshop returned unexpected pixel data, so nothing was written." +
+  " Try again. If it keeps happening, save your work and restart Photoshop.";
+
 async function readPixels(doc, layer, preserveAlpha) {
-  const options = { documentID: doc.id, layerID: layer.id, colorSpace: "RGB", componentSize: 8 };
+  const componentSize = getDocBits(doc) === 16 ? 16 : 8;
+  const step = "reading pixels";
+  const options = { documentID: doc.id, layerID: layer.id };
+  // Requesting a componentSize from a 16-bit document can fail with error -32005. Without
+  // these options Photoshop returns the document's own depth and color space (always RGB here).
+  if (componentSize === 8) Object.assign(options, { colorSpace: "RGB", componentSize });
   if (preserveAlpha) options.applyAlpha = false;
-  const { imageData, sourceBounds } = await imaging.getPixels(options);
+  const { imageData, sourceBounds } = await photoshopStep(step, doc, () => imaging.getPixels(options));
   try {
     const { width, height, components, colorProfile } = imageData;
     if (components !== 3 && components !== 4) {
-      throw new Error("Unsupported pixel format with " + components + " components.");
+      throw userError("Photoshop returned " + components +
+        " color channels per pixel, but Color Unmix needs RGB. Check that Image > Mode is RGB Color and try again.");
     }
     if (!width || !height || !sourceBounds ||
         !Number.isFinite(sourceBounds.left) || !Number.isFinite(sourceBounds.top)) {
-      throw new Error("The selected layer has no usable pixels.");
+      throw userError("\"" + layer.name + "\" has no usable pixels. Select a layer that contains image pixels.");
     }
-    const data = await imageData.getData({ chunky: true });
-    if (data.length !== width * height * components) throw new Error("Pixel buffer size did not match the layer.");
+    const data = await photoshopStep(step, doc, () => imageData.getData({ chunky: true }));
+    if (data.length !== width * height * components) throw userError(INCOMPLETE_READ +
+      " Details: got " + data.length + " values, expected " + width * height * components + ".");
+    if (data.BYTES_PER_ELEMENT !== componentSize / 8) {
+      throw userError(INCOMPLETE_READ +
+        " Details: got " + data.BYTES_PER_ELEMENT * 8 + "-bit pixels, expected " + componentSize + "-bit.");
+    }
     // Keep an owned copy because getData's backing storage is host-specific.
-    return { data: Uint8Array.from(data), width, height, components, colorProfile, sourceBounds };
+    const owned = componentSize === 16 ? Uint16Array.from(data) : Uint8Array.from(data);
+    return { data: owned, max: componentSize === 16 ? MAX_16_BIT : 255, width, height, components, colorProfile, sourceBounds };
   } finally {
     imageData.dispose();
   }
@@ -425,20 +625,21 @@ async function readPixels(doc, layer, preserveAlpha) {
 async function writePixels(doc, layer, frame, data, commandName, context) {
   checkCancelled(context);
   const { width, height, colorProfile, sourceBounds } = frame;
-  const image = await imaging.createImageDataFromBuffer(data, {
+  const step = "writing pixels";
+  const image = await photoshopStep(step, doc, () => imaging.createImageDataFromBuffer(data, {
     width, height, components: 4, colorSpace: "RGB",
     colorProfile: colorProfile || "sRGB IEC61966-2.1"
-  });
+  }));
   try {
     checkCancelled(context);
-    await imaging.putPixels({
+    await photoshopStep(step, doc, () => imaging.putPixels({
       documentID: doc.id,
       layerID: layer.id,
       imageData: image,
       replace: true,
       targetBounds: { left: sourceBounds.left, top: sourceBounds.top },
       commandName
-    });
+    }));
   } finally {
     image.dispose();
   }
@@ -446,9 +647,10 @@ async function writePixels(doc, layer, frame, data, commandName, context) {
 }
 
 async function unmixFrame(frame, options, context, commandName) {
-  const { data, width, height, components } = frame;
+  const { data, width, height, components, max } = frame;
   const totalPixels = width * height;
-  const rgba = new Uint8Array(totalPixels * 4);
+  const rgba = max === 255 ? new Uint8Array(totalPixels * 4) : new Uint16Array(totalPixels * 4);
+  const targetRGB = scaleTargetRGB(options.targetRGB, max);
   let changedPixels = 0;
   let nonTransparent = false;
 
@@ -459,8 +661,8 @@ async function unmixFrame(frame, options, context, commandName) {
     const r = data[input];
     const g = data[input + 1];
     const b = data[input + 2];
-    const a = components === 4 ? data[input + 3] : 255;
-    const result = unmixFromTargetRGB(r, g, b, a, options.targetRGB, options);
+    const a = components === 4 ? data[input + 3] : max;
+    const result = unmixFromTargetRGB(r, g, b, a, targetRGB, options, max);
     if (result.changed) changedPixels++;
     rgba[output] = result.changed ? result.rgb[0] : r;
     rgba[output + 1] = result.changed ? result.rgb[1] : g;
@@ -477,16 +679,17 @@ async function unmixFrame(frame, options, context, commandName) {
   return { rgba, changedPixels, nonTransparent };
 }
 
-async function colorFrame(data, components, pct, context) {
+async function colorFrame(data, components, pct, context, max = 255) {
   checkCancelled(context);
   if (components === 4 && pct === 100) return data;
-  const rgba = new Uint8Array(data.length / components * 4);
+  const length = data.length / components * 4;
+  const rgba = max === 255 ? new Uint8Array(length) : new Uint16Array(length);
   for (let input = 0, output = 0; input < data.length; input += components, output += 4) {
     const r = data[input];
     const g = data[input + 1];
     const b = data[input + 2];
-    const alpha = components === 4 ? data[input + 3] : 255;
-    const rgb = alpha > 0 ? shadowColorRGB(r, g, b, pct) : [r, g, b];
+    const alpha = components === 4 ? data[input + 3] : max;
+    const rgb = alpha > 0 ? shadowColorRGB(r, g, b, pct, max) : [r, g, b];
     rgba[output] = rgb[0];
     rgba[output + 1] = rgb[1];
     rgba[output + 2] = rgb[2];
@@ -505,16 +708,17 @@ async function runColorUnmix() {
   const options = getUIOptions();
   const commandName = "Color Unmix";
 
-  await core.executeAsModal(async (context) => {
+  await runModal(async (context) => {
     const doc = requireDocument(initialDoc.id);
-    if (!isSupportedDocMode(doc.mode)) throw new Error("This action supports RGB documents only.");
+    requireRGBDocument(doc, "Color Unmix");
+    requireSupportedBitDepth(doc);
     const src = requireSingleLayer(doc, layerID);
-    if (!isSupportedLayer(src)) throw new Error("Select an unlocked normal pixel layer.");
+    requireUsableLayer(src);
 
     const changedPixels = await withHistory(context, doc, commandName, async () => {
       context.reportProgress({ value: 0.02, commandName });
       setStatus("Duplicating layer…");
-      const duplicate = await src.duplicate();
+      const duplicate = await photoshopStep("duplicating the layer", doc, () => src.duplicate());
       duplicate.name = src.name + "_unmix";
 
       setStatus("Reading pixels…");
@@ -536,32 +740,45 @@ async function maskFromTransparencyOnly() {
   const initialDoc = requireDocument();
   const layerID = requireSingleLayer(initialDoc).id;
   const commandName = "Mask from Transparency";
-  await core.executeAsModal(async (context) => {
+  await runModal(async (context) => {
     const doc = requireDocument(initialDoc.id);
     const src = requireSingleLayer(doc, layerID);
-    if (src.allLocked) throw new Error("Select one unlocked layer.");
-    if (src.isBackgroundLayer) throw new Error("Background layer is not supported for mask from transparency.");
+    if (src.isBackgroundLayer) requireUsableLayer(src);
+    if (src.allLocked) {
+      throw userError("\"" + src.name + "\" is locked. Turn off its locks at the top of the Layers panel.");
+    }
 
     await withHistory(context, doc, commandName, async () => {
       setStatus("Applying mask from transparency…");
-      const [result] = await action.batchPlay([{
-        _obj: "make",
-        at: { _enum: "channel", _ref: "channel", _value: "mask" },
-        new: { _class: "channel" },
-        using: { _enum: "userMaskEnabled", _value: "transparency" }
-      }], { synchronousExecution: true });
-      if (result && result._obj === "error") throw new Error(result.message || "Photoshop could not create the mask.");
+      let failure = "";
+      try {
+        const [result] = await action.batchPlay([{
+          _obj: "make",
+          at: { _enum: "channel", _ref: "channel", _value: "mask" },
+          new: { _class: "channel" },
+          using: { _enum: "userMaskEnabled", _value: "transparency" }
+        }], { synchronousExecution: true });
+        if (result && result._obj === "error") failure = result.message || "Photoshop gave no reason.";
+      } catch (error) {
+        console.error(error);
+        failure = stripErrorPrefix(error?.message || error);
+      }
+      if (failure) {
+        throw userError("Photoshop could not make a mask from \"" + src.name +
+          "\". Check that it is a pixel layer with transparency and does not already have a layer mask." +
+          " Original error: " + failure);
+      }
     });
     setStatus("Done. Mask from transparency applied.");
   }, { commandName });
 }
 
 async function createProductShadow(assigned, options, pct) {
-  await core.executeAsModal(async (context) => {
+  await runModal(async (context) => {
     const doc = requireDocument();
     const { source, cutout, anchor, originals } = requireRoles(doc, assigned);
     const cutoutBounds = cutout.boundsNoEffects;
-    if (!hasArea(cutoutBounds)) throw new Error("The selected cutout has no usable bounds.");
+    if (!hasArea(cutoutBounds)) throw userError("The product cutout \"" + cutout.name + "\" is empty. Set a layer that contains the cut-out product.");
 
     setStatus("Recovering shadow pixels…");
     context.reportProgress({ value: 0.05, commandName: PRODUCT_COMMAND });
@@ -605,7 +822,7 @@ async function createProductShadow(assigned, options, pct) {
           !sameBounds(product.boundsNoEffects, cutoutBounds) ||
           !sameBounds(shadow.boundsNoEffects, baseline.boundsNoEffects) ||
           baseline.visible || !baseline.allLocked) {
-        throw new Error("Photoshop did not preserve the expected layer arrangement or placement.");
+        throw userError(ARRANGEMENT_ERROR);
       }
 
       checkCancelled(context);
@@ -625,7 +842,7 @@ async function createProductShadow(assigned, options, pct) {
         if (!isOriginalsGroup(holder) || holderIndex <= 0 ||
             doc.layers[holderIndex - 1]?.id !== group.id ||
             holder.layers[0]?.id !== anchor.id || holder.layers[1]?.id !== lower.id) {
-          throw new Error("Photoshop could not preserve the original layers in the hidden group.");
+          throw userError(ARRANGEMENT_ERROR);
         }
       }
       group.visible = true;
@@ -637,7 +854,7 @@ async function createProductShadow(assigned, options, pct) {
 }
 
 async function applyShadowColor(documentID, groupID, pct) {
-  await core.executeAsModal(async (context) => {
+  await runModal(async (context) => {
     const doc = requireDocument(documentID);
     const { baseline, shadow, empty, pct: savedPct } = requireEditableOutput(doc, groupID);
     if (pct === savedPct) {
@@ -655,10 +872,42 @@ async function applyShadowColor(documentID, groupID, pct) {
       if (frame) await writePixels(doc, shadow, frame, rgba, COLOR_COMMAND, context);
       shadow.name = shadowLayerName(pct);
       if (!sameBounds(shadow.boundsNoEffects, baseline.boundsNoEffects)) {
-        throw new Error("Photoshop changed the shadow bounds during the write.");
+        throw userError("Photoshop changed the shadow's size or position while recoloring it, so the change was not kept." +
+          " Try again. If it keeps happening, create the group again.");
       }
     });
     setStatus("Shadow Color set to " + pct + "%.");
+  }, { commandName: COLOR_COMMAND });
+}
+
+async function applyLayerShadowColor(documentID, sourceID, pct) {
+  await runModal(async (context) => {
+    const doc = requireDocument(documentID);
+    const { source, copy, pct: savedPct } = requireColorLayer(doc);
+    if (source.id !== sourceID) throw userError("The selected layer changed. Try again with the intended layer selected.");
+    if (pct === savedPct) {
+      setStatus("This layer already uses " + pct + "% color.");
+      return;
+    }
+    setStatus("Reading pixels…");
+    const frame = await readPixels(doc, source, true);
+    const rgba = await colorFrame(frame.data, frame.components, pct, context, frame.max);
+    await withHistory(context, doc, COLOR_COMMAND, async () => {
+      const target = copy || await photoshopStep("duplicating the layer", doc, () => source.duplicate());
+      await writePixels(doc, target, frame, rgba, COLOR_COMMAND, context);
+      target.name = source.name + " [Shadow color " + pct + "%]";
+      if (!copy) {
+        const siblings = source.parent ? source.parent.layers : doc.layers;
+        if (siblings[indexOfLayer(siblings, source.id) - 1]?.id !== target.id) {
+          target.move(source, constants.ElementPlacement.PLACEBEFORE);
+        }
+        target.visible = true;
+        // Both layers together would show the shadow twice.
+        source.visible = false;
+      }
+      doc.activeLayers = [target];
+    });
+    setStatus("Shadow Color set to " + pct + "%." + (copy ? "" : " The unmixed layer is hidden below the new one."));
   }, { commandName: COLOR_COMMAND });
 }
 
@@ -681,6 +930,8 @@ function readFiniteField(id) {
   return value === "" ? NaN : Number(value);
 }
 
+const INVALID_TARGET = "Enter a target color as 3 or 6 hex digits, such as #FFFFFF, and a tolerance from 0 to 100.";
+
 function readProductOptions() {
   const target = tryParseCompleteHex($("hexInput").value);
   const values = ["rInput", "gInput", "bInput"].map(readFiniteField);
@@ -694,20 +945,20 @@ function getState() {
   if (!panelVisible || busy) return null;
   try {
     const doc = app.activeDocument;
-    if (!doc || !isSupportedDocMode(doc.mode)) return null;
+    if (!doc) return { problem: "Open an image to see a preview." };
+    requireRGBDocument(doc, "Live Preview");
     const options = readProductOptions();
-    if (!options) return null;
+    if (!options) return { problem: INVALID_TARGET };
 
     if (roles.source || roles.cutout) {
       const { source, cutout } = requireRoles(doc, roles);
-      return { document: doc, source, cutout, options, shadowColorPct, productMode: true };
+      return { document: doc, componentSize: getDocBits(doc), source, cutout, options, shadowColorPct, productMode: true };
     }
-    const selected = doc.activeLayers;
-    const source = selected && selected.length === 1 ? selected[0] : null;
-    if (!isSupportedLayer(source)) return null;
-    return { document: doc, source, cutout: null, options, shadowColorPct: 100 };
+    const source = requireSingleLayer(doc);
+    requireUsableLayer(source);
+    return { document: doc, componentSize: getDocBits(doc), source, cutout: null, options, shadowColorPct: 100 };
   } catch (error) {
-    return null;
+    return { problem: explainError(error, "reading the selection") };
   }
 }
 
@@ -765,6 +1016,15 @@ function readOutputForUI(doc) {
   }
 }
 
+function readColorLayerForUI(doc) {
+  try {
+    if (!doc || selectedOutput(doc)) return {};
+    return { layer: requireColorLayer(doc) };
+  } catch (error) {
+    return { message: explainError(error, "checking the selected layer") };
+  }
+}
+
 function updateShadowReadout() {
   $("cuShadowColorValue").textContent = shadowColorPct + "%";
 }
@@ -783,8 +1043,9 @@ function refreshProductUI() {
   try {
     requireRoles(doc, roles);
   } catch (error) {
-    message = error.message || String(error);
+    message = explainError(error, "checking the assigned layers");
   }
+  if (!message && !readProductOptions()) message = INVALID_TARGET;
   $("cuProductMessage").textContent = message;
   $("cuProductCreate").disabled = busy || !!message || !readProductOptions();
   $("cuProductSetSource").disabled = busy || !doc;
@@ -792,17 +1053,29 @@ function refreshProductUI() {
   $("cuProductClear").disabled = busy || !(roles.source || roles.cutout);
 
   const output = readOutputForUI(doc);
-  const key = output ? doc.id + "/" + output.group.id + "/" + output.pct : "";
-  if (output && key !== selectedOutputKey) {
-    shadowColorPct = output.pct;
+  let { layer: colorLayer, message: colorMessage } = output ? {} : readColorLayerForUI(doc);
+  if (!output && !colorLayer && !colorMessage) {
+    try {
+      if (selectedOutput(doc)) requireEditableOutput(doc);
+    } catch (error) {
+      colorMessage = explainError(error, "checking the selected group");
+    }
+  }
+  const savedPct = output ? output.pct : colorLayer?.pct ?? null;
+  const editedID = output ? output.group.id : colorLayer?.copy?.id;
+  const key = savedPct !== null ? doc.id + "/" + editedID + "/" + savedPct : "";
+  if (key && key !== selectedOutputKey) {
+    shadowColorPct = savedPct;
     $("cuShadowColor").value = String(shadowColorPct);
   }
   selectedOutputKey = key;
   updateShadowReadout();
-  $("cuShadowApply").disabled = busy || !output;
-  $("cuShadowOutputHint").textContent = output
-    ? "Selected group uses " + output.pct + "% color."
-    : "Select a generated group or one of its layers to edit it.";
+  $("cuShadowApply").disabled = busy || !(output || colorLayer);
+  let hint = colorMessage || "Select an unmixed layer, or a generated group or one of its layers.";
+  if (output) hint = "Selected group uses " + output.pct + "% color.";
+  else if (colorLayer?.copy) hint = "Selected layer uses " + colorLayer.pct + "% color.";
+  else if (colorLayer) hint = "Use this on a layer you already unmixed. The result goes on a new layer.";
+  $("cuShadowOutputHint").textContent = hint;
 }
 
 function refreshPanel() {
@@ -812,6 +1085,7 @@ function refreshPanel() {
     refreshProductUI();
   } catch (error) {
     console.error("Color Unmix could not refresh Product + Shadow controls", error);
+    if ($("cuProductMessage")) $("cuProductMessage").textContent = explainError(error, "updating these controls");
   }
   invalidatePreview();
 }
@@ -824,20 +1098,21 @@ function assignRole(role, label) {
   requireProductLayer(doc, ref, label);
   const other = roles[role === "source" ? "cutout" : "source"];
   if (other && other.documentID === ref.documentID && other.layerID === ref.layerID) {
-    throw new Error("Assign two different layers.");
+    throw userError("The original photo and the product cutout must be two different layers. Select another layer for one of them.");
   }
   roles = { ...roles, [role]: ref };
   setStatus("Assigned " + layer.name + " as " + label + ".");
 }
 
-async function runPanelTask(task) {
+async function runPanelTask(action, task) {
   if (busy) return;
   busy = true;
+  userCancelled = false;
   refreshPanel();
   try {
     await task();
   } catch (error) {
-    const message = error.message || String(error);
+    const message = userCancelled ? "Cancelled." : explainError(error, action);
     if (message !== "Cancelled.") console.error(error);
     setStatus(message === "Cancelled." ? message : "Error: " + message);
   } finally {
@@ -848,16 +1123,16 @@ async function runPanelTask(task) {
 
 function bindProductUI() {
   if (!$("cuProductSection")) return;
-  $("cuProductSetSource").addEventListener("click", () => runPanelTask(() => assignRole("source", "original photo")));
-  $("cuProductSetCutout").addEventListener("click", () => runPanelTask(() => assignRole("cutout", "product cutout")));
+  $("cuProductSetSource").addEventListener("click", () => runPanelTask("setting the original photo", () => assignRole("source", "original photo")));
+  $("cuProductSetCutout").addEventListener("click", () => runPanelTask("setting the product cutout", () => assignRole("cutout", "product cutout")));
   $("cuProductClear").addEventListener("click", () => {
     roles = { source: null, cutout: null };
     setStatus("Cleared the assigned roles.");
     refreshPanel();
   });
-  $("cuProductCreate").addEventListener("click", () => runPanelTask(() => {
+  $("cuProductCreate").addEventListener("click", () => runPanelTask("creating Product + Shadow", () => {
     const options = readProductOptions();
-    if (!options) throw new Error("Enter a valid target color and tolerance.");
+    if (!options) throw userError(INVALID_TARGET);
     return createProductShadow(roles, options, shadowColorPct);
   }));
   function onColorInput() {
@@ -869,8 +1144,11 @@ function bindProductUI() {
   }
   $("cuShadowColor").addEventListener("input", onColorInput);
   $("cuShadowColor").addEventListener("change", onColorInput);
-  $("cuShadowApply").addEventListener("click", () => runPanelTask(() => {
+  $("cuShadowApply").addEventListener("click", () => runPanelTask("applying Shadow Color", () => {
     const doc = requireDocument();
+    if (!selectedOutput(doc)) {
+      return applyLayerShadowColor(doc.id, requireColorLayer(doc).source.id, shadowColorPct);
+    }
     const { group } = requireEditableOutput(doc);
     return applyShadowColor(doc.id, group.id, shadowColorPct);
   }));
@@ -893,7 +1171,7 @@ function bindUI() {
       syncRGBFromHex(true);
       updateMiniSwatch();
     } catch (error) {
-      setStatus("Error: " + (error.message || error));
+      setStatus("Error: " + explainError(error, "reading the target color"));
     }
     refreshPanel();
   });
@@ -928,13 +1206,13 @@ function bindUI() {
     refreshPanel();
   });
 
-  $("useFgBtn").addEventListener("click", () => runPanelTask(() => {
+  $("useFgBtn").addEventListener("click", () => runPanelTask("reading the foreground color", () => {
     applyForegroundColorToUI();
     setStatus("Foreground color loaded.");
   }));
   $("refreshBtn").addEventListener("click", refreshPanel);
-  $("runBtn").addEventListener("click", () => runPanelTask(runColorUnmix));
-  $("maskBtn").addEventListener("click", () => runPanelTask(maskFromTransparencyOnly));
+  $("runBtn").addEventListener("click", () => runPanelTask("running Color Unmix", runColorUnmix));
+  $("maskBtn").addEventListener("click", () => runPanelTask("making the mask", maskFromTransparencyOnly));
 
   syncHexFromRGB();
   syncToleranceInputs("number");
@@ -942,7 +1220,7 @@ function bindUI() {
 }
 
 const refreshEvents = ["select", "show", "hide", "set", "make", "delete", "move", "open", "close",
-  "rename", "undo"];
+  "rename", "undo", "convertMode"];
 
 function scheduleRefresh() {
   if (!panelVisible || busy || refreshTimer !== undefined) return;
@@ -958,6 +1236,7 @@ async function registerPanelNotifications() {
     return true;
   } catch (error) {
     console.error("Color Unmix could not subscribe to Photoshop notifications", error);
+    setStatus("The panel cannot update by itself. After changing layers or documents, open the Document section and click Refresh.");
     return false;
   }
 }
@@ -972,12 +1251,15 @@ function showPanel() {
       previewController = createPreview({
         app, imaging, unmixFromTargetRGB, getState,
         isPanelVisible: () => panelVisible,
+        explainError: (error) => explainError(error, "drawing the preview"),
         inspectCutout: inspectPreviewCutout,
         withReadScope: (read) => core.executeAsModal(read, { commandName: "Color Unmix Preview" }),
         transformShadowRGB: ([r, g, b], pct) => shadowColorRGB(r, g, b, pct)
       });
     } catch (error) {
       console.error("Color Unmix preview could not initialize", error);
+      setStatus("Live Preview could not start, but the other tools still work. Reload the plugin to try again. Original error: " +
+        stripErrorPrefix(error?.message || error));
     }
   }
 

@@ -1,8 +1,8 @@
 {
   "manifestVersion": 5,
-  "id": "com.timos.whiteunmixtransparency",
-  "name": "Color Unmix Transparency",
-  "version": "2.0.0",
+  "id": "com.johofowo.colorunmix16bitfork",
+  "name": "Color Unmix Transparency (16-bit fork)",
+  "version": "2.4.0",
   "main": "index.html",
   "host": {
     "app": "PS",
@@ -33,7 +33,7 @@
       "type": "panel",
       "id": "whiteUnmixPanel",
       "label": {
-        "default": "Color Unmix"
+        "default": "Color Unmix (16-bit fork)"
       },
       "icons": [
         {
