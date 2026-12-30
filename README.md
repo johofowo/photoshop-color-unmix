@@ -1,8 +1,17 @@
-# Color Unmix (Photoshop UXP Plugin)
+# Color Unmix (Photoshop UXP Plugin) – 16-bit fork
+
+This is a modified copy of [Color Unmix by T. Podroushnyack](https://github.com/dunkel-Stern/photoshop-color-unmix). It has its own name and plugin ID so it can be installed beside the original. For step-by-step help, see [instructions.md](instructions.md).
 
 Works best on images with flat or near-flat light backgrounds.
 
 Remove a flat background color, such as white or another light studio background, by converting it into real transparency using color unmixing.
+
+## New in 2.4.0 (this fork)
+
+- **16-bit support (experimental):** **Run Color Unmix** works on 16-bit RGB documents without converting them to 8-bit.
+- **Shadow Color on any unmixed layer:** no Product + Shadow group needed, in 8-bit or 16-bit.
+- **Clearer errors:** messages say what is wrong and how to fix it, and an orange **!** appears next to **Document** when the document or layer can't be used.
+- **Bit depth** is shown in the Document section.
 
 ## New in 2.0
 
@@ -189,11 +198,11 @@ The cutout and gray background are identical in all three exports. At **0%** the
 
 ## Installation
 
-1. Download the `color-unmix-v2.0.0.ccx` installer from [GitHub Releases](https://github.com/dunkel-Stern/photoshop-color-unmix/releases/latest).
-2. Open it with Creative Cloud Desktop.
-3. In Photoshop, choose **Plugins → Color Unmix Transparency → Color Unmix**.
+1. Download the `.ccx` installer from [this fork's GitHub Releases](https://github.com/johofowo/photoshop-color-unmix/releases/latest).
+2. Double-click it to open it with Creative Cloud Desktop. Adobe warns that the plugin isn't verified. If you trust the source, click **Install locally**, then **OK**.
+3. In Photoshop, choose **Plugins → Color Unmix Transparency (16-bit fork) → Color Unmix (16-bit fork)**.
 
-Version 2.0 was tested in Photoshop 2027 (28.0) on Windows. Product + Shadow requires an 8-bit RGB document with the original photo and cutout on separate, aligned pixel layers.
+Requires Photoshop 24.2 or later. Product + Shadow requires an 8-bit RGB document with the original photo and cutout on separate, aligned pixel layers.
 
 ## Usage
 

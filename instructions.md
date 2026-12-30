@@ -6,7 +6,7 @@ It does not find the subject for you. It works best on photos with one flat, eve
 
 **Contents**
 
-1. [Load the plugin](#1-load-the-plugin)
+1. [Install the plugin](#1-install-the-plugin)
 2. [Check your document](#2-check-your-document)
 3. [Remove a background color](#3-remove-a-background-color)
 4. [Preview before you run](#4-preview-before-you-run)
@@ -15,20 +15,18 @@ It does not find the subject for you. It works best on photos with one flat, eve
 7. [Combine a product cutout with its shadow](#7-combine-a-product-cutout-with-its-shadow)
 8. [If something doesn't work](#8-if-something-doesnt-work)
 
-## 1. Load the plugin
+## 1. Install the plugin
 
-You need Photoshop 24.2 or later and Adobe's UXP Developer Tool.
+You need Photoshop 24.2 or later and the Creative Cloud desktop app.
 
-1. Download this plugin's files as a ZIP and unzip them into a folder you will keep.
-2. In Photoshop, open **Preferences > Plugins**, turn on **Enable Developer Mode**, and restart Photoshop.
-3. Open UXP Developer Tool while Photoshop is running.
-4. Click **Add Plugin** and choose `manifest.json` from the unzipped folder.
-5. Click **Load**.
-6. In Photoshop, choose **Plugins > Color Unmix Transparency (16-bit fork) > Color Unmix (16-bit fork)**.
+1. Get the `.ccx` installer file from the person who shared the plugin, or from the [GitHub Releases page](https://github.com/johofowo/photoshop-color-unmix/releases/latest).
+2. Double-click the `.ccx` file. The Creative Cloud app opens.
+3. Adobe warns that the plugin isn't verified. If you trust the person who sent it, click **Install locally**, then **OK**.
+4. Open Photoshop and choose **Plugins > Color Unmix Transparency (16-bit fork) > Color Unmix (16-bit fork)**. If it isn't there, restart Photoshop.
 
-If the plugin is missing later, open UXP Developer Tool and click **Load** again.
+You can keep the original Color Unmix plugin installed. This one has a separate name.
 
-**To update:** remove the old entry in UXP Developer Tool, then add and load the `manifest.json` from the new download.
+**To update:** download the newer `.ccx` file and double-click it.
 
 ## 2. Check your document
 
