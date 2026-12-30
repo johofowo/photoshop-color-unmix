@@ -8,7 +8,7 @@ Remove a flat background color, such as white or another light studio background
 
 - **Product + Shadow** pairs an original studio photo with a clean, aligned cutout that you supply. It keeps the product above the recovered shadow, preserves the cutout's mask, and stores the original layers in a hidden group. One Undo restores the previous layer arrangement.
 - **Live Preview** lets you compare the result on white, gray, black, or a custom background. Click a point in Fit to inspect it at 100%. Fit can show just the shadow when a cutout mask is too large to sample at source resolution.
-- **Shadow Color** sets how much of the recovered color bleed to retain, from neutral to original color. Select the generated group and use **Apply to selected group** to adjust it later, including after reopening the PSD.
+- **Shadow Color** sets how much of the recovered color bleed to retain, from neutral to original color. Select the generated group, or a layer you already unmixed, and use **Apply to selection** to adjust it later, including after reopening the PSD.
 - The panel uses Photoshop's native Spectrum controls and scrolls in compact layouts. The single-layer **Run Color Unmix** and **Mask from transparency** actions are still available.
 
 <img src="demo/color-unmix-2-fit.jpg" alt="Full Photoshop Color Unmix panel with the peach demo in Fit on 50% gray and Product + Shadow controls expanded" width="242"> <img src="demo/color-unmix-2-detail.jpg" alt="Full Photoshop Color Unmix panel showing the peach edge at 100% on black with the Shadow Color controls expanded" width="242">

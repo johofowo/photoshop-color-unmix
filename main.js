@@ -398,6 +398,38 @@ function requireRoles(doc, assigned) {
   };
 }
 
+const COLOR_COPY_NAME = /^([\s\S]*) \[Shadow color (100|[1-9]?\d)%\]$/;
+
+// Shadow Color on a layer outside a generated group. The recolored copy sits directly above
+// its unmixed source, so either one can be selected and changes always start from the source.
+function requireColorLayer(doc) {
+  if (!isSupportedDocMode(doc.mode)) throw new Error("Shadow Color supports RGB documents only.");
+  requireSupportedBitDepth(doc);
+  const usable = (layer) => isSupportedLayer(layer) && !layer.locked;
+  const selected = requireSingleLayer(doc);
+  if (!usable(selected)) {
+    throw new Error("Select an unlocked, unmixed pixel layer, or a generated group or one of its layers.");
+  }
+  const siblings = selected.parent ? selected.parent.layers : doc.layers;
+  const index = indexOfLayer(siblings, selected.id);
+  const selectedMatch = COLOR_COPY_NAME.exec(selected.name);
+  const sourceIndex = selectedMatch ? index + 1 : index;
+  const source = siblings[sourceIndex];
+  if (selectedMatch && (!usable(source) || source.name !== selectedMatch[1])) {
+    throw new Error("Shadow Color needs the unlocked source layer \"" + selectedMatch[1] +
+      "\" directly below this layer.");
+  }
+  const above = sourceIndex > 0 ? siblings[sourceIndex - 1] : null;
+  const match = above ? COLOR_COPY_NAME.exec(above.name) : null;
+  const copy = match && match[1] === source.name ? above : null;
+  if (copy && !usable(copy)) throw new Error("Unlock the recolored layer above this one first.");
+  const next = copy ? siblings[sourceIndex - 2] : above;
+  if ([source, copy, next].some((layer) => layer && layer.isClippingMask)) {
+    throw new Error("Shadow Color cannot use a layer that is part of a clipping stack.");
+  }
+  return { source, copy, pct: copy ? Number(match[2]) : null };
+}
+
 function sameBounds(a, b) {
   return a.left === b.left && a.top === b.top && a.right === b.right && a.bottom === b.bottom;
 }
@@ -537,16 +569,17 @@ async function unmixFrame(frame, options, context, commandName) {
   return { rgba, changedPixels, nonTransparent };
 }
 
-async function colorFrame(data, components, pct, context) {
+async function colorFrame(data, components, pct, context, max = 255) {
   checkCancelled(context);
   if (components === 4 && pct === 100) return data;
-  const rgba = new Uint8Array(data.length / components * 4);
+  const length = data.length / components * 4;
+  const rgba = max === 255 ? new Uint8Array(length) : new Uint16Array(length);
   for (let input = 0, output = 0; input < data.length; input += components, output += 4) {
     const r = data[input];
     const g = data[input + 1];
     const b = data[input + 2];
-    const alpha = components === 4 ? data[input + 3] : 255;
-    const rgb = alpha > 0 ? shadowColorRGB(r, g, b, pct) : [r, g, b];
+    const alpha = components === 4 ? data[input + 3] : max;
+    const rgb = alpha > 0 ? shadowColorRGB(r, g, b, pct, max) : [r, g, b];
     rgba[output] = rgb[0];
     rgba[output + 1] = rgb[1];
     rgba[output + 2] = rgb[2];
@@ -723,6 +756,37 @@ async function applyShadowColor(documentID, groupID, pct) {
   }, { commandName: COLOR_COMMAND });
 }
 
+async function applyLayerShadowColor(documentID, sourceID, pct) {
+  await core.executeAsModal(async (context) => {
+    const doc = requireDocument(documentID);
+    const { source, copy, pct: savedPct } = requireColorLayer(doc);
+    if (source.id !== sourceID) throw new Error("The selected layer changed. Try again with the intended layer selected.");
+    if (pct === savedPct) {
+      setStatus("This layer already uses " + pct + "% color.");
+      return;
+    }
+    setStatus("Reading pixels…");
+    const frame = await readPixels(doc, source, true);
+    const rgba = await colorFrame(frame.data, frame.components, pct, context, frame.max);
+    await withHistory(context, doc, COLOR_COMMAND, async () => {
+      const target = copy || await photoshopStep("duplicating the layer", doc, () => source.duplicate());
+      await writePixels(doc, target, frame, rgba, COLOR_COMMAND, context);
+      target.name = source.name + " [Shadow color " + pct + "%]";
+      if (!copy) {
+        const siblings = source.parent ? source.parent.layers : doc.layers;
+        if (siblings[indexOfLayer(siblings, source.id) - 1]?.id !== target.id) {
+          target.move(source, constants.ElementPlacement.PLACEBEFORE);
+        }
+        target.visible = true;
+        // Both layers together would show the shadow twice.
+        source.visible = false;
+      }
+      doc.activeLayers = [target];
+    });
+    setStatus("Shadow Color set to " + pct + "%." + (copy ? "" : " The unmixed layer is hidden below the new one."));
+  }, { commandName: COLOR_COMMAND });
+}
+
 function bindSectionToggles() {
   document.querySelectorAll("[data-toggle]").forEach((header) => {
     const section = $(header.dataset.toggle);
@@ -826,6 +890,15 @@ function readOutputForUI(doc) {
   }
 }
 
+function readColorLayerForUI(doc) {
+  try {
+    if (!doc || selectedOutput(doc)) return {};
+    return { layer: requireColorLayer(doc) };
+  } catch (error) {
+    return { message: error.message || String(error) };
+  }
+}
+
 function updateShadowReadout() {
   $("cuShadowColorValue").textContent = shadowColorPct + "%";
 }
@@ -853,17 +926,22 @@ function refreshProductUI() {
   $("cuProductClear").disabled = busy || !(roles.source || roles.cutout);
 
   const output = readOutputForUI(doc);
-  const key = output ? doc.id + "/" + output.group.id + "/" + output.pct : "";
-  if (output && key !== selectedOutputKey) {
-    shadowColorPct = output.pct;
+  const { layer: colorLayer, message: colorMessage } = output ? {} : readColorLayerForUI(doc);
+  const savedPct = output ? output.pct : colorLayer?.pct ?? null;
+  const editedID = output ? output.group.id : colorLayer?.copy?.id;
+  const key = savedPct !== null ? doc.id + "/" + editedID + "/" + savedPct : "";
+  if (key && key !== selectedOutputKey) {
+    shadowColorPct = savedPct;
     $("cuShadowColor").value = String(shadowColorPct);
   }
   selectedOutputKey = key;
   updateShadowReadout();
-  $("cuShadowApply").disabled = busy || !output;
-  $("cuShadowOutputHint").textContent = output
-    ? "Selected group uses " + output.pct + "% color."
-    : "Select a generated group or one of its layers to edit it.";
+  $("cuShadowApply").disabled = busy || !(output || colorLayer);
+  let hint = colorMessage || "Select an unmixed layer, or a generated group or one of its layers.";
+  if (output) hint = "Selected group uses " + output.pct + "% color.";
+  else if (colorLayer?.copy) hint = "Selected layer uses " + colorLayer.pct + "% color.";
+  else if (colorLayer) hint = "Use this on a layer you already unmixed. The result goes on a new layer.";
+  $("cuShadowOutputHint").textContent = hint;
 }
 
 function refreshPanel() {
@@ -932,6 +1010,9 @@ function bindProductUI() {
   $("cuShadowColor").addEventListener("change", onColorInput);
   $("cuShadowApply").addEventListener("click", () => runPanelTask(() => {
     const doc = requireDocument();
+    if (!selectedOutput(doc)) {
+      return applyLayerShadowColor(doc.id, requireColorLayer(doc).source.id, shadowColorPct);
+    }
     const { group } = requireEditableOutput(doc);
     return applyShadowColor(doc.id, group.id, shadowColorPct);
   }));

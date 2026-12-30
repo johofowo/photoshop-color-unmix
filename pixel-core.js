@@ -2,10 +2,6 @@ function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
 }
 
-function clamp8(v) {
-  return clamp(Math.round(v), 0, 255);
-}
-
 function clampTo(v, max) {
   return clamp(Math.round(v), 0, max);
 }
@@ -97,16 +93,16 @@ function unmixFromTargetRGB(r, g, b, srcAlpha, targetRGB, options, max = 255) {
   return { changed, rgb: [nr, ng, nb], alpha: na };
 }
 
-// Works in the same 8-bit RGB space as the recovered pixel. Alpha never enters this transform.
-function shadowColorRGB(r, g, b, shadowColorPct) {
+// Works in the same 0..max RGB space as the recovered pixel. Alpha never enters this transform.
+function shadowColorRGB(r, g, b, shadowColorPct, max = 255) {
   const colorWeight = clamp(shadowColorPct, 0, 100) / 100;
   if (colorWeight === 1) return [r, g, b];
 
   const gray = (2126 * r + 7152 * g + 722 * b) / 10000;
   return [
-    clamp8(gray + (r - gray) * colorWeight),
-    clamp8(gray + (g - gray) * colorWeight),
-    clamp8(gray + (b - gray) * colorWeight)
+    clampTo(gray + (r - gray) * colorWeight, max),
+    clampTo(gray + (g - gray) * colorWeight, max),
+    clampTo(gray + (b - gray) * colorWeight, max)
   ];
 }
 

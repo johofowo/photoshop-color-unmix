@@ -140,3 +140,12 @@ test("16-bit: results are integers in range and rebuild the source over the targ
     });
   }
 });
+
+test("16-bit: shadowColorRGB keeps 100%, neutralizes at 0% and blends between", () => {
+  const color = [30000, 20000, 10000];
+  // (2126 * 30000 + 7152 * 20000 + 722 * 10000) / 10000 = 21404
+  assert.deepStrictEqual(current.shadowColorRGB(...color, 100, MAX16), color);
+  assert.deepStrictEqual(current.shadowColorRGB(...color, 0, MAX16), [21404, 21404, 21404]);
+  assert.deepStrictEqual(current.shadowColorRGB(...color, 50, MAX16), [25702, 20702, 15702]);
+  assert.deepStrictEqual(current.shadowColorRGB(MAX16, MAX16, MAX16, 0, MAX16), [MAX16, MAX16, MAX16]);
+});
