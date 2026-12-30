@@ -452,7 +452,10 @@ const MAX_16_BIT = 32768;
 async function readPixels(doc, layer, preserveAlpha) {
   const componentSize = getDocBits(doc) === 16 ? 16 : 8;
   const step = "reading pixels";
-  const options = { documentID: doc.id, layerID: layer.id, colorSpace: "RGB", componentSize };
+  const options = { documentID: doc.id, layerID: layer.id };
+  // Requesting a componentSize from a 16-bit document can fail with error -32005. Without
+  // these options Photoshop returns the document's own depth and color space (always RGB here).
+  if (componentSize === 8) Object.assign(options, { colorSpace: "RGB", componentSize });
   if (preserveAlpha) options.applyAlpha = false;
   const { imageData, sourceBounds } = await photoshopStep(step, doc, () => imaging.getPixels(options));
   try {

@@ -151,9 +151,10 @@ async function readLayer(imaging, docId, layer, bounds, scale, checkCurrent, com
     sourceBounds: bounds,
     colorSpace: "RGB",
     colorProfile: SRGB,
-    componentSize,
     applyAlpha: false
   };
+  // Requesting a componentSize from a 16-bit document can fail, so take its own depth instead.
+  if (componentSize === 8) options.componentSize = componentSize;
   if (size) options.targetSize = size;
   const pixels = await readImage(() => imaging.getPixels(options), {
     mask: false,
