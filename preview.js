@@ -285,6 +285,7 @@ function createPreview({
   isPanelVisible = () => true,
   inspectCutout,
   transformShadowRGB,
+  explainError = (error) => error?.message || String(error),
   withReadScope = (read) => read()
 }) {
   const element = (part) => {
@@ -413,7 +414,7 @@ function createPreview({
         return;
       }
       clearFrame();
-      status.textContent = "The panel could not display the preview image.";
+      status.textContent = "The panel could not display the preview image. Click Refresh in the Document section to try again.";
     });
     frame.style.width = view.width + "px";
     frame.style.height = view.height + "px";
@@ -454,18 +455,20 @@ function createPreview({
     try {
       const background = backgroundName === "custom" ? parseHex(customHex.value) : BACKGROUNDS[backgroundName];
       if (!background) {
-        status.textContent = "Enter a 3- or 6-digit hex background.";
+        status.textContent = "Enter the background color as 3 or 6 hex digits, such as #D8E9FC.";
         return;
       }
       snapshot = getSnapshot();
       if (!snapshot) {
-        status.textContent = "Select a valid source and enter a valid target.";
+        status.textContent = getState()?.problem ||
+          "Select one pixel layer and enter a target color such as #FFFFFF.";
         return;
       }
       const doc = snapshot.document;
       if (snapshot.componentSize !== 8 && snapshot.componentSize !== 16) {
         status.textContent = "Preview unavailable. Live Preview needs an 8- or 16-bit document. This one is " +
-          (snapshot.componentSize ? snapshot.componentSize + "-bit." : "an unknown bit depth.");
+          (snapshot.componentSize ? snapshot.componentSize + "-bit." : "an unknown bit depth.") +
+          " On a copy, choose Image > Mode > 8 Bits/Channel.";
         return;
       }
       const bounds = intersect(
@@ -473,7 +476,7 @@ function createPreview({
         layerBounds(snapshot.source)
       );
       if (!bounds) {
-        status.textContent = "The source has no pixels inside the canvas.";
+        status.textContent = "This layer has no pixels inside the canvas. Move it into view or select another layer.";
         return;
       }
 
@@ -522,7 +525,7 @@ function createPreview({
     } catch (error) {
       if (error === STALE || !sameRequest()) return;
       clearFrame();
-      status.textContent = "Preview unavailable. " + (error?.message || String(error));
+      status.textContent = "Preview unavailable. " + explainError(error);
     } finally {
       running = false;
       if (queued) void render();
