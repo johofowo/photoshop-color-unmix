@@ -298,6 +298,10 @@ function applyForegroundColorToUI() {
   updateMiniSwatch();
 }
 
+function showDocAlert(visible) {
+  $("docAlert").style.display = visible ? "block" : "none";
+}
+
 function refreshDocInfo() {
   const info = $("docInfo");
   const meta = $("docMeta");
@@ -308,6 +312,7 @@ function refreshDocInfo() {
     if (!doc) {
       info.textContent = "No document is open.";
       meta.textContent = "No document";
+      showDocAlert(false);
       runBtn.disabled = true;
       return;
     }
@@ -336,10 +341,13 @@ function refreshDocInfo() {
     info.textContent = `Mode: ${modeName}\nBit depth: ${depthName}\nLayer: ${layerText}\n${supportText}` +
       (layerProblem ? `\n${layerProblem}` : "");
     meta.textContent = `${modeName} ${depthName} | ${layerText}`;
+    // A finished Product + Shadow group is a valid selection for Shadow Color.
+    showDocAlert(!isSupportedDocMode(doc.mode) || !isSupportedBitDepth(doc) || (!ok && !selectedOutput(doc)));
     runBtn.disabled = busy || !ok;
   } catch (err) {
     info.textContent = `Could not read the document's details. Click Refresh to try again. Original error: ${err?.message || err}`;
     meta.textContent = "Inspect error";
+    showDocAlert(true);
     runBtn.disabled = true;
   }
 }

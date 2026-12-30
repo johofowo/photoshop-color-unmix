@@ -32,7 +32,7 @@ If the plugin is missing later, open UXP Developer Tool and click **Load** again
 
 ## 2. Check your document
 
-Click **Document** at the top of the panel to see the color mode, bit depth and selected layer. If a layer can't be used, the reason appears there.
+Click **Document** at the top of the panel to see the color mode, bit depth and selected layer. If the document or layer can't be used, an orange **!** appears next to **Document**. Open it to see the reason.
 
 | Feature | 8-bit RGB | 16-bit RGB | 32-bit, or not RGB |
 | --- | --- | --- | --- |
@@ -138,7 +138,7 @@ Messages appear at the bottom of the panel or inside the section you are using.
 
 | What you see | What to do |
 | --- | --- |
-| **Run Color Unmix** is gray | Open **Document** to see the reason. |
+| An orange **!** next to **Document**, or **Run Color Unmix** is gray | Open **Document** to see the reason. |
 | **Apply to selection** is gray | Read the note below the button. |
 | The panel shows the wrong layer or document | Open **Document** and click **Refresh**. |
 | Nothing seems to change after running | Hide the original photo layer. It is still visible under the result. |

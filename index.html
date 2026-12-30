@@ -21,6 +21,10 @@
       flex: 1 1 0; min-width: 0; margin-left: 6px; text-align: right;
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
+    #docAlert {
+      display: none; flex: 0 0 auto; width: 16px; height: 16px; margin-left: 4px; border-radius: 8px;
+      background-color: #E68619; color: black; font-size: 12px; font-weight: bold; line-height: 16px; text-align: center;
+    }
     .body { padding: 2px 0 9px; }
     .collapsed .body { display: none; }
     .row { min-width: 0; }
@@ -100,6 +104,7 @@
     <div class="section collapsed" id="docSection">
       <div class="header" data-toggle="docSection">
         <sp-action-button quiet aria-expanded="false" aria-controls="docBody"><span slot="icon" class="caret">▸</span>Document</sp-action-button>
+        <span id="docAlert" role="img" aria-label="Problem found. Open Document for details." title="Problem found. Open Document for details.">!</span>
         <span class="meta" id="docMeta">Checking…</span>
       </div>
       <div class="body" id="docBody">
